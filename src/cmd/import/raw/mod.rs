@@ -138,7 +138,7 @@ impl StagedImport {
         }
         .header(size)?;
         let root = header
-            .format_padded(&mut reader, verity.as_file_mut())
+            .format_scute(&mut reader, verity.as_file_mut())
             .context("streaming scute and formatting verity")?;
         let cow_digest = reader.finish()?;
         cow.as_file().sync_all()?;

@@ -586,7 +586,7 @@ mod tests {
             .annotations
             .insert("dev.pichi.carapace.verity.hash-type".into(), "0".into());
         for byte in [0x42, 0x73] {
-            let data = vec![byte; 8193];
+            let data = vec![byte; 3 * 4096];
             let digest = sha256_digest(&data);
             store.put_blob(&digest, &data).await.unwrap();
             let scute = ScuteDescriptor {
@@ -600,7 +600,7 @@ mod tests {
             manifest.layers.push(Layer::Scute(scute.clone()));
             let header = manifest.verity_header(&scute, Some(scute.size)).unwrap();
             tip = header
-                .format_padded(data.as_slice(), &mut std::io::Cursor::new(Vec::new()))
+                .format_scute(data.as_slice(), &mut std::io::Cursor::new(Vec::new()))
                 .unwrap();
             scutes.push(scute);
         }
@@ -626,7 +626,7 @@ mod tests {
             let data = std::fs::read(&path).unwrap();
             let header = manifest.verity_header(scute, Some(scute.size)).unwrap();
             let mut output = std::io::Cursor::new(Vec::new());
-            let root = header.format_padded(data.as_slice(), &mut output).unwrap();
+            let root = header.format_scute(data.as_slice(), &mut output).unwrap();
             assert_eq!(
                 gpt.partitions[index * 2].label,
                 format!("c:{}", &hex::encode(root)[..34])
@@ -658,7 +658,7 @@ mod tests {
             digest: cow_digest.to_string(),
             size: cow_bytes.len() as u64,
             annotations: ScuteAnnotations {
-                data_blocks: (cow_bytes.len() as u64).div_ceil(4096).try_into().unwrap(),
+                data_blocks: (cow_bytes.len() as u64 / 4096).try_into().unwrap(),
                 salt: hex::encode([0; 32]),
             },
         };
@@ -703,7 +703,7 @@ mod tests {
     #[tokio::test]
     async fn launch_trusts_prepared_scutes_and_never_repairs_them() {
         for compressed in [false, true] {
-            for length in [4097, 8192] {
+            for length in [4096, 8192] {
                 let tmp = TempDir::new().unwrap();
                 let store = FilesystemBlobStore::new(tmp.path());
                 let data = vec![0x5a; length];
@@ -721,7 +721,7 @@ mod tests {
                     digest: digest.to_string(),
                     size: wire.len() as u64,
                     annotations: ScuteAnnotations {
-                        data_blocks: 2u64.try_into().unwrap(),
+                        data_blocks: (length as u64 / 4096).try_into().unwrap(),
                         salt: hex::encode([0; 32]),
                     },
                 };
@@ -733,15 +733,13 @@ mod tests {
                 let mut manifest = manifest_with(vec![pmi_layer(), layer]);
                 let pmi_path = store.blob_path(&manifest.layers[0].digest_str().parse().unwrap());
                 std::fs::write(&pmi_path, vec![0; 8192]).unwrap();
-                let mut padded = data;
-                padded.resize(8192, 0);
                 let root = crate::cmd::verity::VerityParams {
                     data_block_size: 4096,
                     hash_block_size: 4096,
                     salt: vec![0; 32],
                     uuid: [0; 16],
                 }
-                .compute(&padded)
+                .compute(&data)
                 .unwrap()
                 .root_hash;
                 manifest.annotations.insert(
@@ -770,7 +768,7 @@ mod tests {
                 if compressed {
                     std::fs::write(store.blob_path(&digest), b"not a frame").unwrap();
                 }
-                std::fs::write(&files.data, vec![0; 8192]).unwrap();
+                std::fs::write(&files.data, vec![0; length]).unwrap();
                 std::fs::write(&files.verity, vec![0; tree.len()]).unwrap();
                 assert_eq!(
                     build_dillo_args(&manifest, &store, None, None, &Requirements::default())
@@ -778,7 +776,7 @@ mod tests {
                         .unwrap(),
                     argv
                 );
-                assert_eq!(std::fs::read(&files.data).unwrap(), vec![0; 8192]);
+                assert_eq!(std::fs::read(&files.data).unwrap(), vec![0; length]);
                 assert_eq!(std::fs::read(&files.verity).unwrap(), vec![0; tree.len()]);
                 for path in [&files.data, &files.verity] {
                     let bytes = std::fs::read(path).unwrap();
@@ -791,7 +789,7 @@ mod tests {
                     assert!(!path.exists());
                     std::fs::write(path, bytes).unwrap();
                 }
-                for size in [4096, 4097, 8191, 8193] {
+                for size in [0, length - 1, length + 1] {
                     std::fs::write(&files.data, vec![0; size]).unwrap();
                     assert!(
                         build_dillo_args(&manifest, &store, None, None, &Requirements::default())

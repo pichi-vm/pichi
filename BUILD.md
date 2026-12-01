@@ -308,23 +308,18 @@ checks are preflight bounds, not reservations: concurrent writes, copies,
 and reconstructed verity data can still exhaust storage. Such I/O errors
 abort the import and leave tags unchanged.
 
-Every scute must declare a positive `dev.pichi.scute.verity.data-blocks`
-count. The count describes the decoded data rounded up to 4,096-byte blocks;
-it must agree with the raw descriptor size or the actual decoded length.
-Compressed inputs feed the verity formatter while they are decoded, using
-the declared count to place the hash tree. Missing or zero counts fail
-before any output tag changes, including when the blob is already cached.
-Prepared data files include the final block's zero padding so they expose
-the full extent covered by its verity tree. The encoded OCI blob retains its
-original bytes and digest. Raw inputs with a partial final block also receive
-this padded data file; aligned raw inputs use their original cached blob.
+Every scute must declare its data-block count as a positive decimal string in
+`dev.pichi.scute.verity.data-blocks`.
+Multiply this count by the chain's `dev.pichi.carapace.verity.data-block-size`
+(default 4096 bytes) to obtain the exact decoded length. Reject overflow, short
+data and excess data before publishing a tag, including on cache hits. The raw
+OCI descriptor must have this exact size. A zstd descriptor reports the encoded
+size, and its decoded stream must fill exactly the declared blocks.
 
 Pull, import and load verify input bytes and prepare launch inputs before
-publishing image references. Pull and load retain each encoded blob with its
-original OCI digest and prepare uncompressed PMI, native bootconfig text, and
-block-aligned scute data with its verity tree. For aligned raw scutes, the
-original blob is already the prepared data file. Compressed scutes and raw
-scutes with a partial final block have a separate prepared data file.
+publishing image references. A raw scute's blob is its prepared data file.
+Compressed scutes have a separate decoded file. Both have a verity tree.
+Pull and load also prepare uncompressed PMI and native bootconfig text.
 The registry index and manifest retain their original bytes and descriptors.
 
 Run and build use the same file selection and pass prepared data and verity

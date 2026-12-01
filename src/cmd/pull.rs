@@ -523,7 +523,7 @@ mod tests {
         // the closing brace. The whitespace is irrelevant to JSON parsing
         // but changes the byte content + sha256 digest. If cmd::pull
         // re-serialises, the stored bytes won't match the mock's bytes.
-        let dummy_layer_data = b"hello-layer-data";
+        let dummy_layer_data = &[0x11; 4096];
         let layer_digest =
             Digest::Sha256(<sha2::Sha256 as sha2::Digest>::digest(dummy_layer_data).into());
         let (clean_manifest, _clean_digest) = make_scute_manifest(
@@ -611,7 +611,7 @@ mod tests {
         let blob_store = FilesystemBlobStore::new(&g);
         let target: Reference = "ghcr.io/example/foo:bar".parse().unwrap();
         let mock = MockRegistry::new();
-        let layer_data = b"layer-blob-bytes-for-end-state-check";
+        let layer_data = &[0x22; 4096];
         let layer_digest =
             Digest::Sha256(<sha2::Sha256 as sha2::Digest>::digest(layer_data).into());
         let (manifest_bytes, manifest_digest) =
@@ -659,7 +659,7 @@ mod tests {
         let mock = MockRegistry::new();
 
         // Build a pichi manifest first (the picked entry).
-        let layer_data = b"index-walk-layer-bytes";
+        let layer_data = &[0x33; 4096];
         let layer_digest =
             Digest::Sha256(<sha2::Sha256 as sha2::Digest>::digest(layer_data).into());
         let (picked_manifest_bytes, picked_manifest_digest) =
@@ -825,7 +825,7 @@ mod tests {
             digest: scute_digest.to_string(),
             size: scute_size,
             annotations: ScuteAnnotations {
-                data_blocks: (data.len() as u64).div_ceil(4096).try_into().unwrap(),
+                data_blocks: (data.len() as u64 / 4096).try_into().unwrap(),
                 salt: hex::encode([0u8; 32]),
             },
         };
@@ -865,7 +865,7 @@ mod tests {
     #[tokio::test]
     async fn pull_prepares_both_encodings_for_run_and_build() {
         for compressed in [false, true] {
-            for length in [4097, 8192] {
+            for length in [4096, 8192] {
                 let (_tmp, g) = graphroot();
                 let db = open_db(&g);
                 let store = FilesystemBlobStore::new(&g);
@@ -895,13 +895,11 @@ mod tests {
                 let files =
                     crate::cmd::layer::ScuteFiles::new(&manifest, &manifest.layers[0], &store)
                         .unwrap();
-                let expected_data = if compressed || length != 8192 {
-                    source.deflated_path(8192)
+                let expected_data = if compressed {
+                    source.deflated_path(length as u64)
                 } else {
                     source.clone()
                 };
-                let mut padded = data;
-                padded.resize(8192, 0);
                 for _ in 0..2 {
                     pull_inner_with_registry(
                         target.clone(),
@@ -915,7 +913,7 @@ mod tests {
                     .unwrap();
                     assert_eq!(store.get_blob(&manifest_digest).await.unwrap(), bytes);
                     assert_eq!(std::fs::read(&source).unwrap(), wire);
-                    assert_eq!(std::fs::read(&expected_data).unwrap(), padded);
+                    assert_eq!(std::fs::read(&expected_data).unwrap(), data);
                     let tree = std::fs::read(files.verity.clone()).unwrap();
                     assert!(!tree.is_empty());
                     let spec = crate::cmd::run::build_gpt_spec(
@@ -1328,7 +1326,7 @@ mod tests {
                     let store = FilesystemBlobStore::new(&g);
                     let target: Reference = "ghcr.io/example/foo:bar".parse().unwrap();
                     let registry = MockRegistry::new();
-                    let data = vec![0x5a; 4097];
+                    let data = vec![0x5a; 8192];
                     let wire = ruzstd::encoding::compress_to_vec(
                         data.as_slice(),
                         ruzstd::encoding::CompressionLevel::Fastest,

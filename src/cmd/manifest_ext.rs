@@ -109,11 +109,9 @@ impl ManifestExt for Manifest {
             uuid: [0; 16],
         };
         let mut header = params.header_for_blocks(scute.annotations.data_blocks.get())?;
-        if size.is_some_and(|size| {
-            size.div_ceil(u64::from(header.parameters.data.size.bytes().get()))
-                != header.parameters.data.count.get()
-        }) {
-            bail!("scute data_blocks disagrees with COW length");
+        let extent = header.parameters.data_size()?;
+        if size.is_some_and(|size| size != extent) {
+            bail!("scute block count disagrees with COW length");
         }
         header.parameters.hash_type =
             match annotation("dev.pichi.carapace.verity.hash-type", "1").parse::<u32>()? {
