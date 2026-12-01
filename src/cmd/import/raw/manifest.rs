@@ -19,9 +19,8 @@ use conglobate::artifact::{
 /// (Scute + PMI + boot configuration) is assembled later by `pichi import pmi`, which appends the
 /// PMI/boot configuration layers onto an already-imported carapace. See BUILD.md §15.
 ///
-/// - One Scute layer carrying `cow_digest`, `cow_size`, and the
-///   `dev.pichi.scute.verity.salt` annotation (hex-encoded full salt —
-///   32-byte zero parent prefix followed by a 32-byte random suffix).
+/// - One Scute layer carrying the COW digest and the size, data-block count
+///   and full salt from its verity header.
 /// - Top-level chain annotations per Phase 42 D-06:
 ///   - Default geometry/version/hash-type parameters are omitted.
 ///   - `dev.pichi.carapace.verity.hash` = `sha256:<hex>` commits the scute root.
@@ -36,8 +35,7 @@ use conglobate::artifact::{
 pub(super) trait BaseManifest {
     fn base(
         cow_digest: &Digest,
-        cow_size: u64,
-        full_salt: &[u8],
+        header: &devmap_verity::Header,
         root: &[u8; 32],
         created_rfc3339: &str,
         extra: &BTreeMap<String, String>,
@@ -47,8 +45,7 @@ pub(super) trait BaseManifest {
 impl BaseManifest for Manifest {
     fn base(
         cow_digest: &Digest,
-        cow_size: u64,
-        full_salt: &[u8],
+        header: &devmap_verity::Header,
         root: &[u8; 32],
         created_rfc3339: &str,
         extra: &BTreeMap<String, String>,
@@ -71,10 +68,10 @@ impl BaseManifest for Manifest {
 
         let layers = vec![Layer::Scute(ScuteDescriptor {
             digest: cow_digest.to_string(),
-            size: cow_size,
+            size: header.parameters.data_size()?,
             annotations: ScuteAnnotations {
-                data_blocks: cow_size.div_ceil(4096).try_into().context("empty COW")?,
-                salt: hex::encode(full_salt),
+                data_blocks: header.parameters.data.count,
+                salt: hex::encode(header.parameters.salt.as_ref()),
             },
         })];
 
@@ -99,6 +96,17 @@ impl BaseManifest for Manifest {
 mod tests {
     use super::*;
 
+    fn header(salt: &[u8]) -> devmap_verity::Header {
+        crate::cmd::verity::VerityParams {
+            data_block_size: 4096,
+            hash_block_size: 4096,
+            salt: salt.to_vec(),
+            uuid: [0; 16],
+        }
+        .header_for_blocks(4)
+        .unwrap()
+    }
+
     /// IMPORT-05 + manifest_has_locked_verity_params (VALIDATION.md):
     /// chain annotations carry the Phase 42 D-06 locked values.
     #[test]
@@ -107,8 +115,7 @@ mod tests {
         let salt = vec![0u8; 32];
         let m = Manifest::base(
             &cow_digest,
-            16384,
-            &salt,
+            &header(&salt),
             &[0xab; 32],
             "2026-05-07T12:00:00Z",
             &BTreeMap::new(),
@@ -142,8 +149,7 @@ mod tests {
         let salt = vec![0u8; 32]; // Existing layers may have no suffix.
         let m = Manifest::base(
             &cow_digest,
-            16384,
-            &salt,
+            &header(&salt),
             &[0xab; 32],
             "2026-05-07T12:00:00Z",
             &BTreeMap::new(),
@@ -168,8 +174,7 @@ mod tests {
         salt.extend_from_slice(&[0xAB; 32]);
         let m = Manifest::base(
             &cow_digest,
-            16384,
-            &salt,
+            &header(&salt),
             &[0xab; 32],
             "2026-05-07T12:00:00Z",
             &BTreeMap::new(),
@@ -191,8 +196,7 @@ mod tests {
         let salt = vec![0u8; 32];
         let m = Manifest::base(
             &cow_digest,
-            16384,
-            &salt,
+            &header(&salt),
             &[0xab; 32],
             "2026-05-07T12:00:00Z",
             &BTreeMap::new(),
@@ -212,8 +216,7 @@ mod tests {
         let salt = vec![0u8; 32];
         let m = Manifest::base(
             &cow_digest,
-            16384,
-            &salt,
+            &header(&salt),
             &[0xab; 32],
             "2026-05-07T12:00:00Z",
             &BTreeMap::new(),
@@ -254,8 +257,7 @@ mod tests {
         }
         let m = Manifest::base(
             &Digest::Sha256(<sha2::Sha256 as sha2::Digest>::digest(b"deadbeef").into()),
-            16384,
-            &[0u8; 32],
+            &header(&[0; 32]),
             &[0xab; 32],
             "2026-05-07T12:00:00Z",
             &extra,
