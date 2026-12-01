@@ -32,7 +32,14 @@ impl VerityParams {
     /// Derive a header from a known COW byte length.
     pub(super) fn header(&self, data_size: u64) -> io::Result<Header> {
         let block_size = NonZero::new(self.data_block_size).ok_or(io::ErrorKind::InvalidInput)?;
-        self.header_for_blocks(data_size.div_ceil(u64::from(block_size.get())))
+        let block_size = u64::from(block_size.get());
+        if !data_size.is_multiple_of(block_size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "scute has a partial data block",
+            ));
+        }
+        self.header_for_blocks(data_size / block_size)
     }
 
     /// Build a header from its declared `data_blocks` reconstruction input.
@@ -62,12 +69,12 @@ impl VerityParams {
         })
     }
 
-    /// Format an in-memory COW; streaming callers should use `format_padded`.
+    /// Format an in-memory COW; streaming callers should use `format_scute`.
     #[cfg(test)]
     pub(super) fn compute(&self, cow: &[u8]) -> io::Result<VerityOutput> {
         let mut output = Cursor::new(Vec::new());
         let size = cow.len() as u64;
-        let root_hash = self.header(size)?.format_padded(cow, &mut output)?;
+        let root_hash = self.header(size)?.format_scute(cow, &mut output)?;
         Ok(VerityOutput {
             blob: output.into_inner(),
             root_hash,
@@ -75,85 +82,27 @@ impl VerityParams {
     }
 }
 
-/// Validate the declared data-block count and zero-pad only a short final block.
+/// Format exactly the declared number of data blocks and require end of input.
 pub(crate) trait VerityFormat {
-    fn format_padded<R: Read, W: Write + Seek>(self, data: R, hash: W) -> io::Result<[u8; 32]>;
+    fn format_scute<R: Read, W: Write + Seek>(self, data: R, hash: W) -> io::Result<[u8; 32]>;
 }
 
 impl VerityFormat for Header {
-    fn format_padded<R: Read, W: Write + Seek>(self, data: R, hash: W) -> io::Result<[u8; 32]> {
-        let block_size = u64::from(self.parameters.data.size.bytes().get());
-        let remaining = self
-            .parameters
-            .data
-            .count
-            .get()
-            .checked_mul(block_size)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut data = PaddedReader {
-            inner: data,
-            remaining,
-            block_size,
-            eof: false,
-        };
+    fn format_scute<R: Read, W: Write + Seek>(self, mut data: R, hash: W) -> io::Result<[u8; 32]> {
         let root = self.format(&mut data, hash)?;
-        // devmap stops at the declared extent. Check EOF even for aligned input,
-        // so extra decoded bytes and late transport errors aren't missed.
-        data.check_eof()?;
+        // devmap reads exactly the declared extent. Require EOF on the decoded stream.
+        if data.read(&mut [0])? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "data exceeds declared scute blocks",
+            ));
+        }
         root.as_ref().try_into().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "carapace root must be 32 bytes",
             )
         })
-    }
-}
-
-struct PaddedReader<R> {
-    inner: R,
-    remaining: u64,
-    block_size: u64,
-    eof: bool,
-}
-
-impl<R: Read> PaddedReader<R> {
-    fn check_eof(&mut self) -> io::Result<()> {
-        if !self.eof {
-            if self.inner.read(&mut [0])? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "data exceeds declared data_blocks",
-                ));
-            }
-            self.eof = true;
-        }
-        Ok(())
-    }
-}
-
-impl<R: Read> Read for PaddedReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let count = self.remaining.min(out.len() as u64) as usize;
-        if count == 0 {
-            return Ok(0);
-        }
-        if !self.eof {
-            let read = self.inner.read(&mut out[..count])?;
-            if read != 0 {
-                self.remaining -= read as u64;
-                return Ok(read);
-            }
-            if self.remaining >= self.block_size {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "data contains fewer blocks than declared data_blocks",
-                ));
-            }
-            self.eof = true;
-        }
-        out[..count].fill(0);
-        self.remaining -= count as u64;
-        Ok(count)
     }
 }
 
@@ -171,33 +120,16 @@ mod tests {
     }
 
     #[test]
-    fn padding_and_exact_length() {
+    fn raw_scutes_require_complete_blocks() {
         let p = params();
-        let data = vec![0x5a; 4097];
-        let mut padded = data.clone();
-        padded.resize(8192, 0);
-        let output = p.compute(&data).unwrap();
-        assert_eq!(output.blob, p.compute(&padded).unwrap().blob);
-        assert_eq!(
-            output.root_hash,
-            p.header(4097)
-                .unwrap()
-                .format_padded(data.as_slice(), Cursor::new(Vec::new()))
-                .unwrap()
-        );
-        for size in [4096, 8193] {
-            assert!(
-                p.header(size)
-                    .unwrap()
-                    .format_padded(data.as_slice(), Cursor::new(Vec::new()))
-                    .is_err()
-            );
+        for size in [0, 4095, 4097] {
+            assert!(p.header(size).is_err());
         }
-        assert!(p.compute(&[]).is_err());
+        assert_eq!(p.header(8192).unwrap().parameters.data.count.get(), 2);
     }
 
     #[test]
-    fn declared_blocks_allow_only_a_partial_final_block() {
+    fn declared_blocks_require_exact_decoded_length() {
         let p = params();
         for blocks in [1, 2] {
             for length in [0, 1, 4095, 4096, 4097, 8191, 8192, 8193] {
@@ -205,20 +137,19 @@ mod tests {
                 let result = p
                     .header_for_blocks(blocks)
                     .unwrap()
-                    .format_padded(data.as_slice(), Cursor::new(Vec::new()));
-                let fits = match blocks {
-                    1 => (1..=4096).contains(&length),
-                    2 => (4097..=8192).contains(&length),
-                    _ => unreachable!(),
-                };
-                assert_eq!(result.is_ok(), fits, "blocks={blocks}, bytes={length}");
+                    .format_scute(data.as_slice(), Cursor::new(Vec::new()));
+                assert_eq!(
+                    result.is_ok(),
+                    length as u64 == blocks * 4096,
+                    "blocks={blocks}, bytes={length}"
+                );
             }
         }
         assert!(p.header_for_blocks(0).is_err());
         assert!(
             p.header_for_blocks(u64::MAX)
                 .unwrap()
-                .format_padded(&b"x"[..], Cursor::new(Vec::new()))
+                .format_scute(&b"x"[..], Cursor::new(Vec::new()))
                 .is_err()
         );
     }

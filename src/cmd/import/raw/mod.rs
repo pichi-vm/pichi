@@ -133,12 +133,12 @@ impl StagedImport {
         let header = VerityParams {
             data_block_size: 4096,
             hash_block_size: 4096,
-            salt: salt.clone(),
+            salt,
             uuid: [0; 16],
         }
         .header(size)?;
         let root = header
-            .format_padded(&mut reader, verity.as_file_mut())
+            .format_scute(&mut reader, verity.as_file_mut())
             .context("streaming scute and formatting verity")?;
         let cow_digest = reader.finish()?;
         cow.as_file().sync_all()?;
@@ -151,8 +151,7 @@ impl StagedImport {
         }
         let manifest = Manifest::base(
             &cow_digest,
-            size,
-            &salt,
+            &header,
             &root,
             &args.created_rfc3339,
             &args.annotations,

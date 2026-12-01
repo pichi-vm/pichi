@@ -92,7 +92,7 @@ async fn populate_bootable_with_requirements(
                 digest: cow_digest.to_string(),
                 size: cow_bytes.len() as u64,
                 annotations: ScuteAnnotations {
-                    data_blocks: (cow_bytes.len() as u64).div_ceil(4096).try_into().unwrap(),
+                    data_blocks: (cow_bytes.len() as u64 / 4096).try_into().unwrap(),
                     salt: "00".repeat(32),
                 },
             }),
@@ -342,7 +342,7 @@ async fn run_execs_dillo_with_manifest_derived_devices() {
 #[tokio::test]
 async fn loaded_scutes_reach_dillo_as_uncompressed_data_and_verity() {
     for compressed in [false, true] {
-        for length in [4097, 8192] {
+        for length in [4096, 8192] {
             let source = TempDir::new().unwrap();
             let root = graphroot(&source);
             populate_bootable(&root, "workflow:source").await;
@@ -352,7 +352,7 @@ async fn loaded_scutes_reach_dillo_as_uncompressed_data_and_verity() {
             let original = tags.resolve_tag(tag).await.unwrap().unwrap();
             let mut manifest: Manifest =
                 serde_json::from_slice(&store.get_blob(&original).await.unwrap()).unwrap();
-            let mut data = vec![0x5a; length];
+            let data = vec![0x5a; length];
             let wire = if compressed {
                 ruzstd::encoding::compress_to_vec(
                     data.as_slice(),
@@ -368,7 +368,7 @@ async fn loaded_scutes_reach_dillo_as_uncompressed_data_and_verity() {
                 digest: digest.to_string(),
                 size: wire.len() as u64,
                 annotations: ScuteAnnotations {
-                    data_blocks: 2u64.try_into().unwrap(),
+                    data_blocks: (length as u64 / 4096).try_into().unwrap(),
                     salt: "00".repeat(32),
                 },
             };
@@ -381,7 +381,6 @@ async fn loaded_scutes_reach_dillo_as_uncompressed_data_and_verity() {
                 unreachable!()
             };
             let header = manifest.verity_header(scute, None).unwrap();
-            data.resize(8192, 0);
             let root = header
                 .format(data.as_slice(), std::io::Cursor::new(Vec::new()))
                 .unwrap();
@@ -421,8 +420,8 @@ async fn loaded_scutes_reach_dillo_as_uncompressed_data_and_verity() {
             };
             let header = manifest.verity_header(scute, None).unwrap();
             let verity_path = blob.verity_path(&sha256_digest(&header.encode()));
-            let data_path = if compressed || length != 8192 {
-                blob.deflated_path(8192)
+            let data_path = if compressed {
+                blob.deflated_path(length as u64)
             } else {
                 blob.clone()
             };

@@ -34,7 +34,7 @@ impl ScuteFiles {
         let header = manifest.verity_header(scute, (!compressed).then_some(scute.size))?;
         Self::from_header(
             &store.blob_path(&scute.digest.parse()?),
-            compressed || scute.size != header.parameters.data_size()?,
+            compressed,
             &header,
         )
     }
@@ -146,7 +146,7 @@ impl PreparedLayer {
         let digest: Digest = layer.digest_str().parse()?;
         let path = store.blob_path(&digest);
         let scratch = store.scratch_dir().await?;
-        let seed = if matches!(layer, Layer::Scute(_) | Layer::ScuteZstd(_)) {
+        let seed = if matches!(layer, Layer::ScuteZstd(_)) {
             reuse
                 .map(|store| ScuteFiles::new(manifest, layer, store).map(|files| files.data))
                 .transpose()?
@@ -212,23 +212,12 @@ impl PreparedLayer {
             Layer::Scute(scute) => {
                 let mut output = NamedTempFile::new_in(scratch)?;
                 let header = manifest.verity_header(scute, Some(scute.size))?;
-                let (deflated, root) = if header.parameters.data_size()? == scute.size {
-                    (None, header.format_padded(&mut wire, output.as_file_mut())?)
-                } else {
-                    let (data, root) = Self::prepare_data(
-                        &mut wire,
-                        &header,
-                        output.as_file_mut(),
-                        scratch,
-                        data_seed,
-                    )?;
-                    (Some(data), root)
-                };
+                let root = header.format_scute(&mut wire, output.as_file_mut())?;
                 Some(PreparedScute {
                     header,
                     root,
                     verity: output,
-                    deflated,
+                    deflated: None,
                 })
             }
             Layer::ScuteZstd(scute) => {
@@ -261,7 +250,7 @@ impl PreparedLayer {
                     input: Self::decoder(&mut wire)?,
                     output: BufWriter::new(output.as_file()),
                     count: 0,
-                    capacity: fs4::available_space(scratch)?,
+                    limit: fs4::available_space(scratch)?,
                 };
                 io::copy(&mut decoded, &mut io::sink())?;
                 decoded.output.flush()?;
@@ -295,7 +284,7 @@ impl PreparedLayer {
         })
     }
 
-    /// Store the data stream while hashing it, then materialize final-block padding.
+    /// Store the decoded data while formatting its verity tree.
     fn prepare_data(
         input: impl Read,
         header: &devmap_verity::Header,
@@ -307,8 +296,8 @@ impl PreparedLayer {
         // Storage capacity and the header's expansion bound are independent.
         // Concurrent allocations and tree writes can still fail with I/O errors.
         let capacity = fs4::available_space(scratch)?;
-        let padded_size = header.parameters.data_size()?;
-        if padded_size > capacity {
+        let data_size = header.parameters.data_size()?;
+        if data_size > capacity {
             bail!("prepared data extent exceeds available scratch capacity");
         }
         let output = BufWriter::new(PreparedDataWriter::new(data.as_file_mut(), seed)?);
@@ -316,15 +305,13 @@ impl PreparedLayer {
             input,
             output,
             count: 0,
-            capacity,
+            limit: data_size,
         };
-        let root = header.format_padded(&mut decoded, hash)?;
+        let root = header.format_scute(&mut decoded, hash)?;
         decoded.output.flush()?;
-        let count = decoded.count;
         drop(decoded);
-        // Recreate canonical zero padding, even if the clone had a stale tail.
-        data.as_file().set_len(count)?;
-        data.as_file().set_len(padded_size)?;
+        // A reused clone may have a stale tail.
+        data.as_file().set_len(data_size)?;
         Ok((data, root))
     }
 
@@ -559,7 +546,7 @@ impl Read for DecodePipeline {
     }
 }
 
-/// Wire-byte side effects, before decompression or verity padding.
+/// Verify and store wire bytes before decompression.
 struct WireReader<R, W> {
     input: R,
     output: W,
@@ -606,12 +593,12 @@ impl<R: Read, W: Write> WireReader<R, W> {
     }
 }
 
-/// Decoded-byte side effects; synthetic verity padding never reaches this writer.
+/// Write decoded bytes within the scratch storage budget.
 struct DecodedReader<R, W> {
     input: R,
     output: W,
     count: u64,
-    capacity: u64,
+    limit: u64,
 }
 
 impl<R: Read, W: Write> Read for DecodedReader<R, W> {
@@ -621,10 +608,10 @@ impl<R: Read, W: Write> Read for DecodedReader<R, W> {
             .count
             .checked_add(count as u64)
             .ok_or(io::ErrorKind::InvalidData)?;
-        if self.count > self.capacity {
+        if self.count > self.limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "decompressed size exceeds available scratch capacity",
+                "decoded layer exceeds its byte limit",
             ));
         }
         self.output.write_all(&out[..count])?;
@@ -713,7 +700,7 @@ mod tests {
 
     impl Fixture {
         fn new(compressed: bool, declared: u64) -> Self {
-            Self::with_size(compressed, declared, 4097)
+            Self::with_size(compressed, declared, 8192)
         }
 
         fn with_size(compressed: bool, declared: u64, size: usize) -> Self {
@@ -945,10 +932,11 @@ mod tests {
                 std::fs::read(result.source.as_ref().unwrap().path()).unwrap(),
                 fixture.wire
             );
-            let deflated = result.scute.as_ref().unwrap().deflated.as_ref().unwrap();
-            let mut padded = fixture.data.clone();
-            padded.resize(8192, 0);
-            assert_eq!(std::fs::read(deflated.path()).unwrap(), padded);
+            let deflated = &result.scute.as_ref().unwrap().deflated;
+            assert_eq!(deflated.is_some(), compressed);
+            if let Some(data) = deflated {
+                assert_eq!(std::fs::read(data).unwrap(), fixture.data);
+            }
             let params = VerityParams {
                 data_block_size: 4096,
                 hash_block_size: 4096,
@@ -965,29 +953,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn aligned_raw_data_needs_no_prepared_copy() {
-        for compressed in [false, true] {
-            let fixture = Fixture::with_size(compressed, 2, 8192);
-            let scratch = tempfile::tempdir().unwrap();
-            let prepared = fixture.prepare(scratch.path()).unwrap();
-            assert_eq!(
-                prepared.scute.as_ref().unwrap().deflated.is_some(),
-                compressed
-            );
-            assert_eq!(prepared.scute.as_ref().unwrap().root, fixture.root);
-            assert_eq!(
-                std::fs::read(prepared.source.as_ref().unwrap()).unwrap(),
-                fixture.wire
-            );
-        }
-    }
-
     #[tokio::test]
-    async fn data_hints_are_private_and_repair_stale_bytes_and_padding() {
+    async fn data_hints_are_private_and_repair_stale_bytes() {
         use pichi_storage::FilesystemBlobStore;
         for compressed in [false, true] {
-            let fixture = Fixture::with_size(compressed, 40, 160_001);
+            let fixture = Fixture::with_size(compressed, 40, 40 * 4096);
             let dir = tempfile::tempdir().unwrap();
             let store = FilesystemBlobStore::new(dir.path().join("canonical"));
             let hints = FilesystemBlobStore::new(dir.path().join("hints"));
@@ -998,13 +968,12 @@ mod tests {
                 .unwrap()
                 .data;
             std::fs::create_dir_all(hint.parent().unwrap()).unwrap();
-            let mut expected = fixture.data.clone();
-            expected.resize(40 * 4096, 0);
+            let expected = &fixture.data;
             for case in [
                 "valid",
                 "missing",
                 "payload",
-                "padding",
+                "last byte",
                 "short",
                 "long",
                 "directory",
@@ -1016,7 +985,7 @@ mod tests {
                 let mut bytes = expected.clone();
                 match case {
                     "payload" => bytes[65537] ^= 1,
-                    "padding" => *bytes.last_mut().unwrap() = 1,
+                    "last byte" => *bytes.last_mut().unwrap() = 1,
                     "short" => bytes.truncate(65_535),
                     "long" => bytes.extend_from_slice(&[1; 4096]),
                     _ => {}
@@ -1024,7 +993,7 @@ mod tests {
                 #[cfg(unix)]
                 if case == "symlink" {
                     let external = dir.path().join("external-data");
-                    std::fs::write(&external, &expected).unwrap();
+                    std::fs::write(&external, expected).unwrap();
                     std::os::unix::fs::symlink(external, &hint).unwrap();
                 }
                 if case == "directory" {
@@ -1036,7 +1005,7 @@ mod tests {
                 let can_clone = std::fs::File::open(&hint).is_ok_and(|source| {
                     PreparedDataWriter::clone_data(&source, probe.as_file()).is_ok()
                 });
-                if can_clone && case != "symlink" {
+                if compressed && can_clone && case != "symlink" {
                     let scratch = store.scratch_dir().await.unwrap();
                     let prepared = PreparedLayer::read_into(
                         fixture.wire.as_slice(),
@@ -1049,7 +1018,7 @@ mod tests {
                     .unwrap();
                     assert_eq!(prepared.scute.as_ref().unwrap().root, fixture.root);
                     let data = prepared.scute.as_ref().unwrap().deflated.as_ref().unwrap();
-                    assert_eq!(std::fs::read(data.path()).unwrap(), expected, "{case}");
+                    assert_eq!(&std::fs::read(data.path()).unwrap(), expected, "{case}");
                 }
                 let root = PreparedLayer::prepare_cached_reusing(
                     &fixture.manifest,
@@ -1061,10 +1030,10 @@ mod tests {
                 .unwrap();
                 assert_eq!(root, Some(fixture.root), "{case}");
                 let files = ScuteFiles::new(&fixture.manifest, layer, &store).unwrap();
-                assert_eq!(std::fs::read(&files.data).unwrap(), expected, "{case}");
+                assert_eq!(&std::fs::read(&files.data).unwrap(), expected, "{case}");
                 if case == "valid" {
                     std::fs::write(&hint, b"changed after verification").unwrap();
-                    assert_eq!(std::fs::read(&files.data).unwrap(), expected);
+                    assert_eq!(&std::fs::read(&files.data).unwrap(), expected);
                 }
             }
             assert_eq!(
@@ -1101,9 +1070,7 @@ mod tests {
                 .unwrap()
                 .data;
             std::fs::create_dir_all(hint.parent().unwrap()).unwrap();
-            let mut expected = fixture.data.clone();
-            expected.resize(8192, 0);
-            std::fs::write(&hint, expected).unwrap();
+            std::fs::write(&hint, &fixture.data).unwrap();
             let error = PreparedLayer::prepare_cached_reusing(
                 &fixture.manifest,
                 layer,
@@ -1156,9 +1123,7 @@ mod tests {
                 );
                 assert_eq!(std::fs::read(&path).unwrap(), fixture.wire);
             }
-            {
-                let mut padded = fixture.data.clone();
-                padded.resize(8192, 0);
+            if compressed {
                 for stale in [None, Some(vec![0x33; 4097]), Some(vec![0x33; 8192])] {
                     if let Some(bytes) = stale {
                         std::fs::write(&files.data, bytes).unwrap();
@@ -1169,14 +1134,14 @@ mod tests {
                         .await
                         .unwrap();
                     assert_eq!(root, Some(expected.root));
-                    assert_eq!(std::fs::read(&files.data).unwrap(), padded);
+                    assert_eq!(std::fs::read(&files.data).unwrap(), fixture.data);
                 }
             }
         }
     }
 
     #[tokio::test]
-    async fn preparation_variants_share_only_identical_data_extents() {
+    async fn preparation_variants_share_the_exact_data_extent() {
         let mut fixture = Fixture::new(true, 2);
         let dir = tempfile::tempdir().unwrap();
         let store = pichi_storage::FilesystemBlobStore::new(dir.path());
@@ -1186,7 +1151,7 @@ mod tests {
         for (block_size, count, hash_size, hash_type, suffix) in [
             (4096, 2, 4096, 1, "aa"),
             (4096, 2, 4096, 1, "bb"),
-            (1024, 5, 4096, 1, "aa"),
+            (1024, 8, 4096, 1, "aa"),
             (4096, 2, 1024, 1, "aa"),
             (4096, 2, 4096, 0, "aa"),
         ] {
@@ -1213,7 +1178,7 @@ mod tests {
             variants.push((files, fixture.prepare(dir.path()).unwrap().scute.unwrap()));
         }
         assert_eq!(variants[0].0.data, variants[1].0.data);
-        assert_ne!(variants[0].0.data, variants[2].0.data);
+        assert_eq!(variants[0].0.data, variants[2].0.data);
         let trees: std::collections::HashSet<_> =
             variants.iter().map(|(files, _)| &files.verity).collect();
         assert_eq!(trees.len(), 5);
@@ -1227,7 +1192,26 @@ mod tests {
                 std::fs::read(expected.deflated.unwrap().path()).unwrap()
             );
         }
-        assert_eq!(store.blob_path(&digest).prepared_files().unwrap().len(), 7);
+        assert_eq!(store.blob_path(&digest).prepared_files().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn valid_zstd_frames_must_decode_to_the_exact_block_count() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new(true, 2);
+        for length in [8191, 8193] {
+            fixture.wire = ruzstd::encoding::compress_to_vec(
+                vec![0x5a; length].as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            );
+            let Layer::ScuteZstd(scute) = &mut fixture.manifest.layers[0] else {
+                unreachable!()
+            };
+            scute.size = fixture.wire.len() as u64;
+            scute.digest = Digest::Sha256(Sha256::digest(&fixture.wire).into()).to_string();
+            assert!(fixture.prepare(scratch.path()).is_err());
+        }
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1355,7 +1339,7 @@ mod tests {
                 input,
                 output: Vec::new(),
                 count: 0,
-                capacity: 4,
+                limit: 4,
             };
             assert_eq!(io::copy(&mut reader, &mut io::sink()).is_ok(), accepted);
             assert!(reader.output.len() <= 4);
@@ -1364,7 +1348,7 @@ mod tests {
             input: b"12345".as_slice(),
             output: Vec::new(),
             count: 0,
-            capacity: 4,
+            limit: 4,
         };
         let mut chunk = [0; 2];
         assert_eq!(reader.read(&mut chunk).unwrap(), 2);

@@ -694,7 +694,7 @@ pub(super) mod tests {
                 "size": wire.len(),
                 "annotations": {
                     "dev.pichi.scute.verity.salt": hex::encode(self.tip),
-                    "dev.pichi.scute.verity.data-blocks": (cow.len() as u64).div_ceil(4096).to_string(),
+                    "dev.pichi.scute.verity.data-blocks": (cow.len() as u64 / 4096).to_string(),
                 },
             }));
             self.blobs.push(wire);

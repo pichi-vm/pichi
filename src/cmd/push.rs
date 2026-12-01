@@ -289,7 +289,7 @@ mod tests {
                 digest: scute_digest.to_string(),
                 size: data.len() as u64,
                 annotations: ScuteAnnotations {
-                    data_blocks: (data.len() as u64).div_ceil(4096).try_into().unwrap(),
+                    data_blocks: (data.len() as u64 / 4096).try_into().unwrap(),
                     salt: hex::encode([0u8; 32]),
                 },
             })],
@@ -325,7 +325,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn push_inner_skips_present_blobs() {
         let (_tmp, g) = graphroot();
-        let layer_data = b"layer-data-for-skip-test";
+        let layer_data = &[1; 4096];
         let target: Reference = "ghcr.io/example/skip:1".parse().unwrap();
         let (_manifest_digest, layer_digest) =
             seed_cache(&g, &target.to_string(), layer_data).await;
@@ -363,7 +363,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn push_inner_uploads_missing_blobs() {
         let (_tmp, g) = graphroot();
-        let layer_data = b"layer-data-for-upload-test";
+        let layer_data = &[2; 4096];
         let target: Reference = "ghcr.io/example/upload:1".parse().unwrap();
         let (_manifest_digest, layer_digest) =
             seed_cache(&g, &target.to_string(), layer_data).await;
@@ -404,7 +404,7 @@ mod tests {
     async fn push_manifest_pushed_after_all_blobs() {
         // (a) Runtime call-order check.
         let (_tmp, g) = graphroot();
-        let layer_data = b"layer-data-for-order-test";
+        let layer_data = &[3; 4096];
         let target: Reference = "ghcr.io/example/order:1".parse().unwrap();
         let (_manifest_digest, _layer_digest) =
             seed_cache(&g, &target.to_string(), layer_data).await;
@@ -534,7 +534,7 @@ mod tests {
         let db = open_db(&g);
         let target: Reference = "ghcr.io/example/raw:1".parse().unwrap();
 
-        let layer_data = b"raw-bytes-layer-data";
+        let layer_data = &[4; 4096];
         let layer_digest =
             Digest::Sha256(<sha2::Sha256 as sha2::Digest>::digest(layer_data).into());
         blob_store
