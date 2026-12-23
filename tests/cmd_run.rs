@@ -143,6 +143,42 @@ async fn populate_bootable_with_requirements(
     )
 }
 
+/// Rebind `tag` to a copy of its manifest that declares `architecture`.
+async fn declare_architecture(graphroot: &Path, tag: &str, architecture: &str) {
+    let store = FilesystemBlobStore::new(graphroot);
+    let db = FilesystemTagDb::open(graphroot).unwrap();
+    let key = tag
+        .parse::<conglobate::artifact::Reference>()
+        .unwrap()
+        .to_string();
+    let digest = db.resolve_tag(&key).await.unwrap().unwrap();
+    let mut manifest: Manifest =
+        serde_json::from_slice(&store.get_blob(&digest).await.unwrap()).unwrap();
+    manifest.annotations.insert(
+        "org.opencontainers.image.architecture".into(),
+        architecture.into(),
+    );
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let digest = sha256_digest(&bytes);
+    store.put_blob(&digest, &bytes).await.unwrap();
+    db.set_tag(&key, &digest).await.unwrap();
+}
+
+/// Annotations the launcher must accept or reject, and whether it accepts them.
+fn architecture_cases() -> [(Option<&'static str>, bool); 4] {
+    let normalized = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    [
+        (None, true),
+        (Some(std::env::consts::ARCH), true),
+        (Some(normalized), true),
+        (Some("not-this-host"), false),
+    ]
+}
+
 /// Compile once, then copy the native stub beside each test's argument log.
 fn make_stub_dillo(dir: &Path) -> PathBuf {
     static STUB: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -531,6 +567,69 @@ async fn run_resolves_cached_index_references() {
             let argv = std::fs::read_to_string(&record).unwrap();
             assert!(argv.lines().any(|arg| arg == pmi_path.to_string_lossy()));
         }
+    }
+}
+
+#[tokio::test]
+async fn run_checks_image_architecture_before_launch() {
+    for (architecture, accepted) in architecture_cases() {
+        let tmp = TempDir::new().unwrap();
+        let g = graphroot(&tmp);
+        populate_bootable(&g, "myapp:1").await;
+        if let Some(architecture) = architecture {
+            declare_architecture(&g, "myapp:1", architecture).await;
+        }
+        let record = tmp.path().join("argv.txt");
+        let stub = make_stub_dillo(tmp.path());
+        let assert = Command::cargo_bin("pichi")
+            .unwrap()
+            .env("XDG_DATA_HOME", tmp.path())
+            .env("PATH", executable_path::prepend(stub.parent().unwrap()))
+            .args(["run", "myapp:1"])
+            .assert();
+        if accepted {
+            assert.success();
+            assert!(record.is_file(), "{architecture:?} must launch");
+        } else {
+            let assert = assert.failure();
+            let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+            assert!(stderr.contains("does not match host"), "{stderr}");
+            assert!(!record.exists(), "{architecture:?} must not launch");
+        }
+    }
+}
+
+#[tokio::test]
+async fn build_checks_image_architecture_before_launch() {
+    for (architecture, accepted) in architecture_cases() {
+        let tmp = TempDir::new().unwrap();
+        let g = graphroot(&tmp);
+        populate_bootable(&g, "builder:1").await;
+        if let Some(architecture) = architecture {
+            declare_architecture(&g, "builder:1", architecture).await;
+        }
+        build_repo::prepare(tmp.path());
+        let record = tmp.path().join("argv.txt");
+        let stub = make_stub_dillo(tmp.path());
+        // The stub never answers the build port, so every build fails; only
+        // a rejected architecture fails before the launcher starts.
+        let assert = Command::cargo_bin("pichi")
+            .unwrap()
+            .env("XDG_DATA_HOME", tmp.path())
+            .env("PATH", executable_path::prepend(stub.parent().unwrap()))
+            .arg("build")
+            .arg(tmp.path())
+            .args(["--ref", "HEAD", "-b", "builder:1", "-t", "out:1"])
+            .timeout(std::time::Duration::from_secs(15))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+        assert_eq!(
+            stderr.contains("does not match host"),
+            !accepted,
+            "{architecture:?}: {stderr}"
+        );
+        assert_eq!(record.exists(), accepted, "{architecture:?}: {stderr}");
     }
 }
 

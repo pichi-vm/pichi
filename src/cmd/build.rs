@@ -79,6 +79,9 @@ pub async fn run(args: BuildArgs, config: &Config) -> Result<()> {
                 resolve_manifest(&build_image_ref, &db, &blob_store)
                     .await
                     .with_context(|| format!("resolving build image {build_image_ref}"))?;
+            build_manifest.check_architecture().with_context(|| {
+                format!("build image {build_image_ref} cannot run on this host")
+            })?;
             let (pmi, build_scutes) = build_manifest
                 .partition_layers()
                 .with_context(|| format!("build image {build_image_ref} is not bootable"))?;
