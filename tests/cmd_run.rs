@@ -259,6 +259,54 @@ async fn build_channel_preserves_guest_first_exchange() {
 }
 
 #[tokio::test]
+async fn build_vm_failure_leads_with_its_status_and_output() {
+    const MESSAGE: &str = "dillo: machine: open /dev/kvm: Permission denied";
+    for quiet in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        populate_bootable(&graphroot(&tmp), "builder:1").await;
+        build_repo::prepare(tmp.path());
+        let stub = make_stub_dillo(tmp.path());
+        let mut command = Command::cargo_bin("pichi").unwrap();
+        command
+            .env("XDG_DATA_HOME", tmp.path())
+            .env("PATH", executable_path::prepend(stub.parent().unwrap()))
+            .env("PICHI_TEST_DILLO_STDERR", MESSAGE)
+            .env("PICHI_TEST_DILLO_EXIT", "12")
+            .arg("build")
+            .arg(tmp.path())
+            .args(["--ref", "HEAD", "-b", "builder:1", "-t", "out:1"]);
+        if quiet {
+            command.arg("--quiet");
+        }
+        let assert = command
+            .timeout(std::time::Duration::from_secs(15))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+        let error = &stderr[stderr.find("Error: ").expect(&stderr)..];
+        // The launcher's own diagnostic precedes the error that names the VM.
+        assert!(
+            stderr[..stderr.len() - error.len()].contains(MESSAGE),
+            "{stderr}"
+        );
+        let headline = if quiet {
+            error.lines().find(|line| line.starts_with("    0: "))
+        } else {
+            error.lines().next()
+        };
+        assert!(
+            headline.is_some_and(|line| line.ends_with("build VM exited with status 12")),
+            "{stderr}"
+        );
+        assert!(
+            error.contains("build port closed before the guest requested build input"),
+            "{stderr}"
+        );
+        assert!(!error.contains("monitor cleanup"), "{stderr}");
+    }
+}
+
+#[tokio::test]
 async fn run_defaults_to_warnings_and_preserves_log_overrides() {
     let tmp = TempDir::new().unwrap();
     populate_bootable(&graphroot(&tmp), "myapp:1").await;

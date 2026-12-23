@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 
 use super::cache::ImageStore as _;
 use conglobate::artifact::{Digest, Manifest, Reference, Requirements};
@@ -42,6 +42,10 @@ use crate::config::Config;
 const REPO_TAG: &str = "repo";
 const CACHE_TAG: &str = "cache";
 const OUTPUT_TAG: &str = "output";
+
+/// How long either side of the build may outlive the other: the VM after its
+/// build port closes, or the exchange after the VM exits.
+const EXCHANGE_GRACE: Duration = Duration::from_secs(5);
 
 pub async fn run(args: BuildArgs, config: &Config) -> Result<()> {
     let build_image_ref = resolve_build_image(args.build_image.as_deref());
@@ -424,23 +428,31 @@ async fn boot_serve_and_wait(
         ));
     }
 
+    let capture = log.map(|log| &log.file);
     let result = async {
         tokio::select! {
-            response = &mut served => {
-                response.context("build-port reader stopped")??;
-                running.wait(log.map(|log| &log.file)).await
-            }
-            result = running.wait(log.map(|log| &log.file)) => {
-                let result = result?;
-                tokio::time::timeout(Duration::from_secs(5), &mut served).await
-                    .with_context(|| format!("build-port exchange did not finish after {:?}", result.leader))?
-                    .context("build-port reader stopped")?
-                    .with_context(|| format!("build-port exchange failed after {:?}", result.leader))?;
-                Ok(result)
+            exchange = &mut served => match exchange.context("build-port reader stopped")? {
+                Ok(()) => Ok((Ok(()), running.wait(capture).await?)),
+                // The VM stopped before the build began. Its completion
+                // streams its last output and carries its status.
+                Err(error) if error.is::<build_port::Unstarted>() => {
+                    match tokio::time::timeout(EXCHANGE_GRACE, running.wait(capture)).await {
+                        Ok(completion) => Ok((Err(error), completion?)),
+                        Err(_) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            },
+            completion = running.wait(capture) => {
+                let completion = completion?;
+                let exchange = tokio::time::timeout(EXCHANGE_GRACE, &mut served).await
+                    .with_context(|| format!("build-port exchange did not finish after {:?}", completion.leader))?
+                    .context("build-port reader stopped")?;
+                Ok((exchange, completion))
             }
         }
     }.await;
-    let completion = match result {
+    let (exchange, completion) = match result {
         Ok(result) => result,
         Err(error) => {
             // No PID lookup: the authenticated live monitor owns termination.
@@ -450,10 +462,15 @@ async fn boot_serve_and_wait(
         }
     };
     let code = Outcome(completion).code()?;
-    if code != 0 {
-        bail!("build VM exited with status {code}");
+    if code == 0 {
+        return exchange;
     }
-    Ok(())
+    // A failed VM explains its incomplete exchange, not the reverse.
+    let status = format!("build VM exited with status {code}");
+    match exchange {
+        Ok(()) => Err(anyhow!(status)),
+        Err(error) => Err(error.context(status)),
+    }
 }
 
 #[cfg(test)]

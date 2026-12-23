@@ -71,6 +71,9 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
+    if let Ok(message) = std::env::var("PICHI_TEST_DILLO_STDERR") {
+        eprintln!("{message}");
+    }
     if let Ok(code) = std::env::var("PICHI_TEST_DILLO_EXIT") {
         std::process::exit(code.parse().unwrap());
     }

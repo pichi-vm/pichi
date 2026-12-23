@@ -39,7 +39,8 @@ fn encode_failure(error: &str) -> Result<Vec<u8>> {
 /// Exchange build input, then require an explicit successful terminal result.
 ///
 /// On a bad request, writes `[false, message]` before returning `Err`,
-/// so the guest still gets a self-delimiting reply.
+/// so the guest still gets a self-delimiting reply. A port that closes
+/// before the start request returns [`Unstarted`] without a reply.
 pub(crate) fn serve_build_port(
     mut host_rx: impl Read,
     mut host_tx: impl Write,
@@ -47,6 +48,11 @@ pub(crate) fn serve_build_port(
 ) -> Result<()> {
     match ciborium::from_reader::<Requests, _>(&mut host_rx) {
         Ok(Requests::Start(_)) => {}
+        Err(ciborium::de::Error::Io(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            return Err(Unstarted.into());
+        }
         Ok(_) => {
             write_failure_response(&mut host_tx, "expected start command")?;
             bail!("expected start command");
@@ -80,6 +86,19 @@ pub(crate) fn serve_build_port(
     }
     reported.context("acknowledging finish command")
 }
+
+/// The build port closed before the guest requested build input: the VM
+/// stopped before the build began, and nobody remains to read a reply.
+#[derive(Debug)]
+pub(crate) struct Unstarted;
+
+impl std::fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("build port closed before the guest requested build input")
+    }
+}
+
+impl std::error::Error for Unstarted {}
 
 fn write_failure_response(host_tx: &mut impl Write, error: &str) -> Result<()> {
     let failure = encode_failure(error)?;
@@ -336,6 +355,18 @@ mod tests {
         }
         let error = serve_build_port(start_twice.as_slice(), Vec::new(), b"input").unwrap_err();
         assert!(error.to_string().contains("expected finish command"));
+    }
+
+    #[test]
+    fn closed_port_is_unstarted_and_gets_no_reply() {
+        let mut start = Vec::new();
+        ciborium::into_writer(&Request(Start::default()), &mut start).unwrap();
+        for closed in [&[][..], &start[..start.len() - 1]] {
+            let mut tx = Vec::new();
+            let error = serve_build_port(closed, &mut tx, b"input").unwrap_err();
+            assert!(error.is::<Unstarted>(), "{error:#}");
+            assert!(tx.is_empty(), "nobody remains to read a reply");
+        }
     }
 
     #[test]
